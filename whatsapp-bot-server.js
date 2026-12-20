@@ -50,7 +50,7 @@ function calculateDeliveryFee(distanceKm) {
   if (!Number.isFinite(Number(distanceKm)) || Number(distanceKm) < 0) {
     throw new Error('A valid delivery distance is required');
   }
-  return BASE_FEE + Math.max(0, Math.ceil(Number(distanceKm)) - 1) * EXTRA_PER_KM;
+  return BASE_FEE + Math.max(0, Math.ceil(Number(distanceKm)) - BASE_DISTANCE_KM) * EXTRA_PER_KM;
 }
 
 // ---------- SESSIONS ----------
