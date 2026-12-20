@@ -1364,9 +1364,10 @@ app.post('/webhook', async (req, res) => {
         const amountKobo = Math.round(breakdown.total * 100);
         if (!Number.isSafeInteger(amountKobo) || amountKobo < 100) throw new Error('Invalid order amount');
         const pin = crypto.randomInt(1000, 10000).toString();
-        // A Meta retry carries the same message ID. Reuse its payment reference
-        // so a retry cannot create a second order for the same checkout message.
-        const reference = 'QE-WA-' + crypto.createHash('sha256').update(messageId).digest('hex').slice(0, 32);
+        // A Meta retry carries the same message ID, so its reference and order
+        // number remain stable even if the webhook must retry.
+        const messageHash = crypto.createHash('sha256').update(messageId).digest('hex');
+        const reference = 'QE-WA-' + messageHash.slice(0, 32);
         const { data: existingOrder, error: existingOrderError } = await supabase
           .from('orders')
           .select('id, order_number, status, payment_status')
@@ -1378,18 +1379,29 @@ app.post('/webhook', async (req, res) => {
           session.step = 'IDLE';
           return;
         }
-        const orderNumber = existingOrder?.order_number || ('#' + Date.now().toString().slice(-6));
+        const orderNumber = existingOrder?.order_number || ('#WA-' + messageHash.slice(0, 12).toUpperCase());
         let order = existingOrder;
         if (!order) {
-          const { data: insertedOrder, error: insertError } = await supabase.from('orders').insert({
-            order_number: orderNumber, vendor_id: session.vendorId, customer_name: profileName, customer_phone: from,
-            delivery_address: session.address, notes: session.note || null,
-            items: session.cart.map(i => { const qty = Number(i.qty) || 0; const unitPrice = Number(i.price) || 0; return { id: i.id, name: i.name, qty, quantity: qty, price: unitPrice, unit_price: unitPrice, line_total: Math.round(qty * unitPrice * 100) / 100, custom: !!i.custom, unit: i.unit || null }; }),
-            total: subtotal, delivery_fee: fee, status: 'awaiting_payment', delivery_code: pin, source: 'whatsapp',
-            payment_status: 'unpaid', payment_reference: reference, wa_pending: false
-          }).select('id, order_number').single();
-          if (insertError) throw insertError;
-          order = insertedOrder;
+          const { data: createdOrder, error: createOrderError } = await supabase.rpc('create_whatsapp_order', {
+            p_vendor_id: session.vendorId,
+            p_items: session.cart.map(i => ({
+              id: i.id,
+              qty: Number(i.qty),
+              price: Number(i.price)
+            })),
+            p_delivery_address: session.address,
+            p_customer_name: profileName,
+            p_customer_phone: from,
+            p_notes: session.note || null,
+            p_delivery_distance_km: Number(session.distanceKm || 0),
+            p_payment_method: session.paymentMethod,
+            p_order_number: orderNumber,
+            p_payment_reference: reference,
+            p_delivery_code: pin
+          });
+          if (createOrderError) throw createOrderError;
+          if (!createdOrder?.id) throw new Error('The order service did not confirm the WhatsApp order.');
+          order = createdOrder;
         }
         orderId = order.id;
         if (session.paymentMethod === 'bank_transfer') {
