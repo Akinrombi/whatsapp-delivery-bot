@@ -15,8 +15,7 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || process.env.WHATSAPP_PHONE_ID || '';
 const WHATSAPP_GRAPH_API_VERSION = process.env.WHATSAPP_GRAPH_API_VERSION || 'v26.0';
 const META_APP_SECRET = process.env.META_APP_SECRET || '';
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN || 'my_verify_token';
-let missingMetaSecretWarningShown = false;
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || '';
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
 
@@ -255,10 +254,11 @@ app.post('/paystack/webhook', async (req, res) => {
 
 // ---------- WHATSAPP HELPERS ----------
 app.get('/webhook', (req, res) => {
+  if (!VERIFY_TOKEN) return res.sendStatus(503);
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  if (mode && token === VERIFY_TOKEN) res.status(200).send(challenge);
+  if (mode === 'subscribe' && token === VERIFY_TOKEN && challenge) res.status(200).send(challenge);
   else res.sendStatus(403);
 });
 
@@ -1171,37 +1171,52 @@ function sendEditCartList(to, session) {
 
 // ---------- WEBHOOK ----------
 app.post('/webhook', async (req, res) => {
-  // Verify Meta's SHA-256 signature when the app secret is configured in Render.
-  if (META_APP_SECRET) {
-    const signature = String(req.headers['x-hub-signature-256'] || '');
-    const expected = 'sha256=' + crypto.createHmac('sha256', META_APP_SECRET)
-      .update(req.rawBody || Buffer.alloc(0)).digest('hex');
-    const receivedBuffer = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expected);
-    if (receivedBuffer.length !== expectedBuffer.length ||
-        !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)) {
-      return res.sendStatus(401);
-    }
-  } else if (!missingMetaSecretWarningShown) {
-    missingMetaSecretWarningShown = true;
-    console.warn('META_APP_SECRET is not configured; WhatsApp webhook signature validation is disabled.');
+  // Reject unsigned webhook traffic. Configure META_APP_SECRET in Render before deployment.
+  if (!META_APP_SECRET) {
+    console.error('META_APP_SECRET is missing; rejecting WhatsApp webhook requests.');
+    return res.sendStatus(503);
   }
-  res.sendStatus(200);
+  const signature = String(req.headers['x-hub-signature-256'] || '');
+  const expected = 'sha256=' + crypto.createHmac('sha256', META_APP_SECRET)
+    .update(req.rawBody || Buffer.alloc(0)).digest('hex');
+  const receivedBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
+  if (receivedBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)) {
+    return res.sendStatus(401);
+  }
+
   let activeSessionPhone = null;
+  let messageId = null;
+  let messageClaimed = false;
+  let processingSucceeded = false;
+  let processingError = null;
   try {
     const value = req.body.entry?.[0]?.changes?.[0]?.value;
     const message = value?.messages?.[0];
-    if (!message?.id) return;
+    if (!message?.id) return res.sendStatus(200);
+    messageId = String(message.id);
 
-    // Durable deduplication works across Render instances and process restarts.
-    const { error: dedupeError } = await supabase
-      .from('whatsapp_processed_messages')
-      .insert({ message_id: message.id });
-    if (dedupeError) {
-      if (dedupeError.code === '23505') return; // Meta retried an already-processed message.
-      console.error('WhatsApp message deduplication failed:', dedupeError.message);
-      return; // Fail closed: never risk creating a duplicate order.
+    // Claim messages atomically. Completed messages are acknowledged; failed or
+    // expired processing attempts can be retried by Meta without duplicating work.
+    const { data: claimed, error: claimError } = await supabase.rpc('claim_whatsapp_message', {
+      p_message_id: messageId
+    });
+    if (claimError) {
+      console.error('WhatsApp message claim failed:', claimError.message);
+      return res.sendStatus(503);
     }
+    if (claimed !== true) {
+      const { data: prior, error: priorError } = await supabase
+        .from('whatsapp_processed_messages')
+        .select('status')
+        .eq('message_id', messageId)
+        .maybeSingle();
+      if (priorError) return res.sendStatus(503);
+      return res.sendStatus(prior?.status === 'processed' ? 200 : 503);
+    }
+    messageClaimed = true;
+    processingSucceeded = true;
 
     // Global Zenzora shutdown: stop WhatsApp ordering while preserving payment callbacks for orders already created.
     const { data: systemControl, error: systemControlError } = await supabase
@@ -1706,7 +1721,9 @@ app.post('/webhook', async (req, res) => {
     await sendText(from, 'Send *menu* to start an order.');
 
   } catch (err) {
-    console.error('❌ Webhook error:', err.message);
+    processingSucceeded = false;
+    processingError = err?.message || 'WhatsApp message processing failed';
+    console.error('❌ Webhook error:', processingError);
   } finally {
     // Persist only the conversation state, never credentials or payment secrets.
     if (activeSessionPhone && sessions[activeSessionPhone]) {
@@ -1722,6 +1739,25 @@ app.post('/webhook', async (req, res) => {
         console.error('WhatsApp session persistence failed:', sessionError.message);
       }
     }
+
+    if (messageClaimed && messageId) {
+      const now = new Date().toISOString();
+      const { error: stateError } = await supabase
+        .from('whatsapp_processed_messages')
+        .update({
+          status: processingSucceeded ? 'processed' : 'failed',
+          processed_at: processingSucceeded ? now : null,
+          updated_at: now,
+          last_error: processingSucceeded ? null : String(processingError || 'Processing failed').slice(0, 1000)
+        })
+        .eq('message_id', messageId);
+      if (stateError) {
+        console.error('Could not update WhatsApp message processing state:', stateError.message);
+        processingSucceeded = false;
+      }
+    }
+
+    if (!res.headersSent) res.sendStatus(processingSucceeded ? 200 : 500);
   }
 });
 
