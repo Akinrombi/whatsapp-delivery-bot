@@ -1364,16 +1364,33 @@ app.post('/webhook', async (req, res) => {
         const amountKobo = Math.round(breakdown.total * 100);
         if (!Number.isSafeInteger(amountKobo) || amountKobo < 100) throw new Error('Invalid order amount');
         const pin = crypto.randomInt(1000, 10000).toString();
-        const orderNumber = '#' + Date.now().toString().slice(-6);
-        const reference = 'QE-' + crypto.randomUUID();
-        const { data: order, error: insertError } = await supabase.from('orders').insert({
-          order_number: orderNumber, vendor_id: session.vendorId, customer_name: profileName, customer_phone: from,
-          delivery_address: session.address, notes: session.note || null,
-          items: session.cart.map(i => { const qty = Number(i.qty) || 0; const unitPrice = Number(i.price) || 0; return { id: i.id, name: i.name, qty, quantity: qty, price: unitPrice, unit_price: unitPrice, line_total: Math.round(qty * unitPrice * 100) / 100, custom: !!i.custom, unit: i.unit || null }; }),
-          total: subtotal, delivery_fee: fee, status: 'awaiting_payment', delivery_code: pin, source: 'whatsapp',
-          payment_status: 'unpaid', payment_reference: reference, wa_pending: false
-        }).select('id').single();
-        if (insertError) throw insertError;
+        // A Meta retry carries the same message ID. Reuse its payment reference
+        // so a retry cannot create a second order for the same checkout message.
+        const reference = 'QE-WA-' + crypto.createHash('sha256').update(messageId).digest('hex').slice(0, 32);
+        const { data: existingOrder, error: existingOrderError } = await supabase
+          .from('orders')
+          .select('id, order_number, status, payment_status')
+          .eq('payment_reference', reference)
+          .maybeSingle();
+        if (existingOrderError) throw existingOrderError;
+        if (existingOrder && (existingOrder.status === 'cancelled' || existingOrder.payment_status !== 'unpaid')) {
+          await sendText(from, 'This checkout message has already been processed. Please send *menu* to start a fresh order if you still need help.');
+          session.step = 'IDLE';
+          return;
+        }
+        const orderNumber = existingOrder?.order_number || ('#' + Date.now().toString().slice(-6));
+        let order = existingOrder;
+        if (!order) {
+          const { data: insertedOrder, error: insertError } = await supabase.from('orders').insert({
+            order_number: orderNumber, vendor_id: session.vendorId, customer_name: profileName, customer_phone: from,
+            delivery_address: session.address, notes: session.note || null,
+            items: session.cart.map(i => { const qty = Number(i.qty) || 0; const unitPrice = Number(i.price) || 0; return { id: i.id, name: i.name, qty, quantity: qty, price: unitPrice, unit_price: unitPrice, line_total: Math.round(qty * unitPrice * 100) / 100, custom: !!i.custom, unit: i.unit || null }; }),
+            total: subtotal, delivery_fee: fee, status: 'awaiting_payment', delivery_code: pin, source: 'whatsapp',
+            payment_status: 'unpaid', payment_reference: reference, wa_pending: false
+          }).select('id, order_number').single();
+          if (insertError) throw insertError;
+          order = insertedOrder;
+        }
         orderId = order.id;
         if (session.paymentMethod === 'bank_transfer') {
           const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
