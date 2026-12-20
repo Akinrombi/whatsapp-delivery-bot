@@ -10,7 +10,7 @@ Customer ordering runs through WhatsApp. The bot connects to the shared Supabase
 - `OPENAI_API_KEY` — OpenAI API key used server-side to transcribe customer WhatsApp voice notes. Keep it only in Render secrets; API usage is billed separately from ChatGPT.
 - `PHONE_NUMBER_ID` — WhatsApp sender phone-number ID. The server also accepts the legacy `WHATSAPP_PHONE_ID` name.
 - `WHATSAPP_GRAPH_API_VERSION` — Graph API version; default is `v26.0`.
-- `META_APP_SECRET` — Meta app secret used to verify `X-Hub-Signature-256` on incoming WhatsApp webhooks. Set this before production. The server logs a warning and accepts unsigned webhooks if it is missing.
+- `META_APP_SECRET` — required Meta app secret used to verify `X-Hub-Signature-256` on every incoming WhatsApp webhook. The server rejects webhook requests with HTTP 503 until this secret is configured; it never accepts unsigned requests.
 - `VERIFY_TOKEN` — private string configured to match the Meta webhook verification setting.
 - `PAYSTACK_SECRET_KEY` — Paystack secret key for checkout and webhook verification.
 - `PUBLIC_BASE_URL` — public Render URL used for payment callbacks.
@@ -30,7 +30,7 @@ npm start
 
 ## Render deployment
 
-Use the existing Render Web Service connected to this repository. Keep the existing start command and configure the environment variables above in the Render service settings. Deploy from the `main` branch.
+Use the existing Render Web Service connected to this repository. Keep the existing start command and configure the environment variables above in the Render service settings. Apply the matching Supabase migrations from the `delivery-dashboard` repository before deploying this branch. Deploy from the `main` branch only after CI passes and the Meta secret is configured.
 
 ## Meta webhook
 
@@ -42,11 +42,20 @@ https://YOUR_RENDER_SERVICE.onrender.com/webhook
 
 Use the same `VERIFY_TOKEN` value in Meta and Render, and subscribe to the `messages` field.
 
+## Database migration prerequisites
+
+Before deploying the webhook reliability and atomic checkout changes, apply these Supabase migrations from `Akinrombi/delivery-dashboard` in order:
+
+- `202612200002_whatsapp_webhook_reliability.sql`
+- `202612200003_atomic_whatsapp_order_creation.sql`
+
+The bot uses the service-role-only RPCs created by these migrations. Do not deploy the bot branch before the migrations are applied.
+
 ## Important launch checks
 
 - Verify that the WhatsApp number is a production business number and that the access token is a long-lived system-user token.
 - Use a live Paystack key only when the business is ready to accept real payments; keep test credentials for controlled testing.
-- Configure and test Meta webhook signature verification before public launch.
+- Configure `META_APP_SECRET` and `VERIFY_TOKEN` in Render before deployment; the webhook fails closed until both are present.
 - Confirm that the Render service is on an always-on plan suitable for live order processing. The bot currently keeps conversational state in process memory, so restarts can interrupt unfinished conversations; durable session storage is still required before scaling to multiple instances.
 - Test a complete WhatsApp order, Paystack verification, vendor acceptance, rider assignment, delivery PIN verification, and customer status notifications using controlled test accounts.
 
