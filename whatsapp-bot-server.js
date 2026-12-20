@@ -839,7 +839,7 @@ async function sendMenuList(to, vendorId, page = 0, note = '', category = null) 
 
 async function sendMenuFlow(to, vendorId, page = 0, note = '', category = null) {
   const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('is_open, accepting_orders').eq('id', vendorId).maybeSingle();
-  if (orderStatusError || !orderStatus || orderStatus.accepting_orders === false) {
+  if (orderStatusError || !orderStatus || orderStatus.is_open !== true || orderStatus.accepting_orders === false) {
     await sendText(to, 'This restaurant has paused new orders. Please choose another restaurant or try again later.');
     return;
   }
@@ -989,7 +989,7 @@ async function searchRestaurantsForNaturalOrder(to, rawText, profileName, sessio
   }
   const { data: vendors, error: vendorError } = await supabase.from('vendors')
      .select('id, store_name, address, phone, latitude, longitude, accepting_orders')
-    .eq('is_open', true).eq('accepting_orders', true).eq('accepting_orders', true).order('store_name', { ascending: true }).limit(200);
+    .eq('is_open', true).eq('accepting_orders', true).order('store_name', { ascending: true }).limit(200);
   if (vendorError || !vendors?.length) {
     await sendText(to, 'Sorry, I could not find any open restaurants right now. Please try again shortly.');
     return;
@@ -1413,7 +1413,7 @@ app.post('/webhook', async (req, res) => {
        session.vendorId = v.id; session.vendorName = v.store_name;
        const itemIds = lastOrder.items.map(i => i.id).filter(id => id);
        if (itemIds.length > 0) {
-          const { data: freshItems } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').in('id', itemIds);
+          const { data: freshItems } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').eq('vendor_id', v.id).in('id', itemIds);
           const freshMap = {}; (freshItems || []).forEach(f => { freshMap[f.id] = f; });
           session.cart = lastOrder.items.map(i => { const f = freshMap[i.id]; return isMenuItemAvailable(f) ? { id: f.id, name: f.name, price: Number(f.price), qty: i.qty } : null; }).filter(i => i !== null);
        } else { session.cart = []; }
@@ -1598,7 +1598,7 @@ app.post('/webhook', async (req, res) => {
     // SELECT VENDOR & CATEGORIES
     if (listId && listId.startsWith('vendor_')) {
       const vendorId = listId.replace('vendor_', '');
-      const { data: v } = await supabase.from('vendors').select('id, store_name, is_open').eq('id', vendorId).maybeSingle();
+      const { data: v } = await supabase.from('vendors').select('id, store_name, is_open, accepting_orders').eq('id', vendorId).maybeSingle();
       if (!v || !v.is_open || v.accepting_orders === false) { await sendText(from, 'Restaurant closed or not accepting orders.'); return; }
       session.vendorId = v.id; session.vendorName = v.store_name; session.cart = []; session.menuPage = 0; session.lastCategory = null;
       const { data: cats } = await supabase.from('menu_items').select('category').eq('vendor_id', vendorId).eq('in_stock', true).or('stock_pause_until.is.null,stock_pause_until.lte.' + new Date().toISOString()).not('category', 'is', null);
