@@ -30,7 +30,7 @@ npm start
 
 ## Render deployment
 
-Use the existing Render Web Service connected to this repository. Keep the existing start command and configure the environment variables above in the Render service settings. Apply the matching Supabase migrations from the `delivery-dashboard` repository before deploying this branch. Deploy from the `main` branch only after CI passes and the Meta secret is configured.
+Use the existing Render Web Service connected to this repository. Keep the existing start command and configure the environment variables above in the Render service settings. Apply the matching Supabase migrations from the canonical `Akinrombi/Akinrombi-zenzora-customer-app` repository before deploying this branch. They are recorded in the customer repository's `supabase/migrations/` directory. Deploy from the `main` branch only after CI passes and the Meta secret is configured.
 
 ## Meta webhook
 
@@ -44,10 +44,12 @@ Use the same `VERIFY_TOKEN` value in Meta and Render, and subscribe to the `mess
 
 ## Database migration prerequisites
 
-Before deploying the webhook reliability and atomic checkout changes, apply these Supabase migrations from `Akinrombi/delivery-dashboard` in order:
+Before deploying the webhook reliability and atomic checkout changes, confirm these canonical Supabase migrations are applied in `Akinrombi/Akinrombi-zenzora-customer-app`:
 
-- `202612200002_whatsapp_webhook_reliability.sql`
-- `202612200003_atomic_whatsapp_order_creation.sql`
+- `20261220095821_whatsapp_webhook_reliability.sql`
+- `20261220095829_atomic_whatsapp_order_creation.sql`
+
+These migrations have already been applied to the connected Supabase project; the source-control record is in the customer repository's production-hardening PR.
 
 The bot uses the service-role-only RPCs created by these migrations. Do not deploy the bot branch before the migrations are applied.
 
