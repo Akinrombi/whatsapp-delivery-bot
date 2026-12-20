@@ -22,8 +22,8 @@ const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
 
 // DELIVERY FEE CONSTANTS
 const BASE_FEE = 1000;
-const BASE_DISTANCE_KM = 3;
-const EXTRA_PER_KM = 300;
+const BASE_DISTANCE_KM = 1;
+const EXTRA_PER_KM = 200;
 
 const FLOW_ID = process.env.FLOW_ID || '';            
 const FLOW_MODE = process.env.FLOW_MODE || 'published'; 
@@ -48,9 +48,10 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 }
 
 function calculateDeliveryFee(distanceKm) {
-  if (distanceKm <= BASE_DISTANCE_KM) return BASE_FEE;
-  const extraKm = distanceKm - BASE_DISTANCE_KM;
-  return Math.round(BASE_FEE + (extraKm * EXTRA_PER_KM));
+  if (!Number.isFinite(Number(distanceKm)) || Number(distanceKm) < 0) {
+    throw new Error('A valid delivery distance is required');
+  }
+  return BASE_FEE + Math.max(0, Math.ceil(Number(distanceKm)) - 1) * EXTRA_PER_KM;
 }
 
 // ---------- SESSIONS ----------
@@ -89,7 +90,7 @@ async function refreshCartPricesFromSavedMenu(session) {
   let changed = false;
   const missing = [];
   for (const cartItem of session.cart) {
-    const matched = findMatchingMenuItem(cartItem.name, menuItems || []);
+    const matched = (menuItems || []).find(item => String(item.id) === String(cartItem.id)) || findMatchingMenuItem(cartItem.name, menuItems || []);
     if (!matched || !Number.isFinite(Number(matched.price)) || Number(matched.price) <= 0) { missing.push(cartItem.name); continue; }
     if (String(cartItem.id) !== String(matched.id) || Number(cartItem.price) !== Number(matched.price) || cartItem.name !== matched.name || cartItem.custom) changed = true;
     cartItem.id = matched.id; cartItem.name = matched.name; cartItem.price = Number(matched.price); cartItem.custom = false;
@@ -228,8 +229,8 @@ app.post('/paystack/webhook', async (req, res) => {
         const customerPhone=normalizeWhatsAppPhone(order?.customer_phone);
         if (customerPhone) await sendText(customerPhone,
           providerStatus==='processed'
-            ? '✅ Your QuickEats refund for order '+(order?.order_number||'')+' has been processed by Paystack. Your bank may take additional time to reflect it.'
-            : '⚠️ Your QuickEats refund for order '+(order?.order_number||'')+' could not be completed by Paystack. QuickEats support will follow up.'
+            ? '✅ Your Zenzora refund for order '+(order?.order_number||'')+' has been processed by Paystack. Your bank may take additional time to reflect it.'
+            : '⚠️ Your Zenzora refund for order '+(order?.order_number||'')+' could not be completed by Paystack. Zenzora support will follow up.'
         );
       }
       return res.sendStatus(200);
@@ -446,7 +447,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
         amount: Number(refund.amount_kobo),
         currency: 'NGN',
         customer_note: reason,
-        merchant_note: 'QuickEats partial item refund for order ' + (order.order_number || order.id)
+        merchant_note: 'Zenzora partial item refund for order ' + (order.order_number || order.id)
       }, {
         headers:{ Authorization:'Bearer '+PAYSTACK_SECRET_KEY, 'Content-Type':'application/json' },
         timeout:20000
@@ -475,7 +476,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
       }
 
       const notificationSent = await sendText(customerPhone,
-          '💸 QuickEats refund update for order ' + (order.order_number || '') +
+          '💸 Zenzora refund update for order ' + (order.order_number || '') +
           '\nItem: ' + refund.item_name + ' (' + refund.quantity + ')' +
           '\nAmount: ' + naira(refund.amount) +
           '\nStatus: ' + providerStatus +
@@ -501,7 +502,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
     }
   } catch (error) {
     console.error('Vendor refund endpoint failed:',error.message);
-    return res.status(500).json({success:false,message:'Refund could not be completed. Please contact QuickEats support.'});
+    return res.status(500).json({success:false,message:'Refund could not be completed. Please contact Zenzora support.'});
   }
 });
 
@@ -580,7 +581,7 @@ app.post('/api/vendor/suggest-replacement', async (req,res) => {
     }).select('id,token,expires_at').single();
     if(insertError||!adjustment)return res.status(500).json({success:false,message:'Could not create the customer approval request.'});
 
-    const message='🍽️ *QuickEats order update*\n\nOrder '+(order.order_number||'')+
+    const message='🍽️ *Zenzora order update*\n\nOrder '+(order.order_number||'')+
       '\nSorry, '+String(original.name||'your selected item')+' is unavailable. '+
       vendor.store_name+' suggests '+replacement.name+' instead.\n\nReplacement price: '+naira(replacement.price)+' each (same price as your original item).\nQuantity: '+quantity+
       '\n\nReply *APPROVE '+token+'* to accept, or *REJECT '+token+'* to decline. Nothing will change until you approve. This request expires in 30 minutes.';
@@ -609,7 +610,7 @@ async function handleCustomerReplacementReply(from,text) {
     return true;
   }
   if(!adjustment){
-    await sendText(from,'We could not find that QuickEats replacement code. Please check the code and try again.');
+    await sendText(from,'We could not find that Zenzora replacement code. Please check the code and try again.');
     return true;
   }
   const customerPhone=normalizeWhatsAppPhone(from);
@@ -743,7 +744,7 @@ app.post('/api/rider/resend-delivery-code', async (req, res) => {
       return res.status(409).json({ success: false, message: 'The customer phone number is not in a valid WhatsApp format. Update the customer number before resending.' });
     }
 
-    const message = `🔐 *QuickEats delivery verification code*\n\nYour code for order ${order.order_number} is: *${order.delivery_code}*\n\nPlease share this code only with your assigned QuickEats rider when your order arrives.`;
+    const message = `🔐 *Zenzora delivery verification code*\n\nYour code for order ${order.order_number} is: *${order.delivery_code}*\n\nPlease share this code only with your assigned Zenzora rider when your order arrives.`;
     const sent = await sendText(customerPhone, message);
     if (!sent) {
       await supabase.from('delivery_code_resend_logs').delete().eq('id', logRow.id);
@@ -760,7 +761,7 @@ app.post('/api/rider/resend-delivery-code', async (req, res) => {
 
 // ---------- BOT STEPS ----------
 async function sendMainMenu(to) {
-  await sendList(to, 'QuickEats 🍽️', 'Welcome! Ordering is easy. Tap Order Food to browse restaurants, or simply type what you want, for example: 2 jollof rice and 3 chicken. I will find restaurants and show you the prices before checkout.', 'Start Order', 'What would you like?', [
+  await sendList(to, 'Zenzora 🍽️', 'Welcome! Ordering is easy. Tap Order Food to browse restaurants, or simply type what you want, for example: 2 jollof rice and 3 chicken. I will find restaurants and show you the prices before checkout.', 'Start Order', 'What would you like?', [
     { id: 'service_food', title: '🍔 Order Food', description: 'Browse open restaurants and menus' },
     { id: 'service_search', title: '🔍 Find Food', description: 'Search for a dish or restaurant' },
     { id: 'service_ride', title: '🛺 Book a Ride', description: 'Coming soon' },
@@ -787,8 +788,8 @@ async function sendVendorList(to, page = 0, note = '') {
 }
 
 async function sendMenuList(to, vendorId, page = 0, note = '', category = null) {
-  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('accepting_orders').eq('id', vendorId).maybeSingle();
-  if (orderStatusError || !orderStatus || orderStatus.accepting_orders === false) {
+  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('is_open, accepting_orders').eq('id', vendorId).maybeSingle();
+  if (orderStatusError || !orderStatus || orderStatus.is_open !== true || orderStatus.accepting_orders === false) {
     await sendText(to, 'This restaurant has paused new orders. Please choose another restaurant or try again later.');
     return;
   }
@@ -988,7 +989,7 @@ async function searchRestaurantsForNaturalOrder(to, rawText, profileName, sessio
   }
   const { data: vendors, error: vendorError } = await supabase.from('vendors')
     .select('id, store_name, address, phone, latitude, longitude')
-    .eq('is_open', true).order('store_name', { ascending: true }).limit(200);
+    .eq('is_open', true).eq('accepting_orders', true).order('store_name', { ascending: true }).limit(200);
   if (vendorError || !vendors?.length) {
     await sendText(to, 'Sorry, I could not find any open restaurants right now. Please try again shortly.');
     return;
@@ -1051,7 +1052,7 @@ async function searchRestaurantsForNaturalOrder(to, rawText, profileName, sessio
 }
 
 async function startVendorCustomQuote(to, profileName, session, candidate) {
-  // QuickEats accepts the order immediately and never contacts the restaurant for custom items.
+  // Zenzora accepts the order immediately and never contacts the restaurant for custom items.
   // Items missing from the saved menu are included at ₦0 until an admin adds a menu price.
   // This avoids inventing a price or charging the customer an amount they were not shown.
   session.vendorId = candidate.vendor.id;
@@ -1098,7 +1099,7 @@ async function handleVendorQuoteReply(from, text) {
   }
   if (quote.status !== 'pending' || new Date(quote.expires_at).getTime() < Date.now()) {
     if (quote.status === 'pending') await supabase.from('whatsapp_quote_requests').update({ status: 'expired', updated_at: new Date().toISOString() }).eq('id', quote.id);
-    await sendText(from, 'This QuickEats quote request has expired or has already been answered.');
+    await sendText(from, 'This Zenzora quote request has expired or has already been answered.');
     return true;
   }
   const customerPhone = quote.customer_phone;
@@ -1202,14 +1203,14 @@ app.post('/webhook', async (req, res) => {
       return; // Fail closed: never risk creating a duplicate order.
     }
 
-    // Global QuickEats shutdown: stop WhatsApp ordering while preserving payment callbacks for orders already created.
+    // Global Zenzora shutdown: stop WhatsApp ordering while preserving payment callbacks for orders already created.
     const { data: systemControl, error: systemControlError } = await supabase
       .from('quickeats_system_control')
       .select('enabled, shutdown_message')
       .eq('id', 'global')
       .maybeSingle();
     if (systemControlError || !systemControl || systemControl.enabled === false) {
-      await sendText(message.from, systemControl?.shutdown_message || 'QuickEats is temporarily unavailable. Please try again later.');
+      await sendText(message.from, systemControl?.shutdown_message || 'Zenzora is temporarily unavailable. Please try again later.');
       return;
     }
 
@@ -1264,7 +1265,7 @@ app.post('/webhook', async (req, res) => {
       let answers = {}; try { answers = JSON.parse(message.interactive.nfm_reply.response_json || '{}'); } catch (e) {}
       if (!session.vendorId || !session.flowItems.length) { await sendText(from, 'Session expired. Send *menu*.'); return; }
       const ids = session.flowItems.map(i => i.id);
-      const { data: fresh } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').in('id', ids);
+      const { data: fresh } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').eq('vendor_id', session.vendorId).in('id', ids);
       const freshById = {}; (fresh || []).forEach(f => { freshById[f.id] = f; });
       const added = [], skipped = [];
       session.flowItems.forEach((it, idx) => {
@@ -1326,7 +1327,7 @@ app.post('/webhook', async (req, res) => {
         const pricing = await refreshCartPricesFromSavedMenu(session);
         if (pricing.missing.length) {
           session.step = 'AWAITING_CONFIRM';
-          await sendText(from, '⚠️ I cannot calculate a correct total yet because these items do not have a saved, available menu price: ' + pricing.missing.join(', ') + '. Your order has not been charged. Please ask the QuickEats admin to add the correct prices to this restaurant menu, then confirm checkout again.');
+          await sendText(from, '⚠️ I cannot calculate a correct total yet because these items do not have a saved, available menu price: ' + pricing.missing.join(', ') + '. Your order has not been charged. Please ask the Zenzora admin to add the correct prices to this restaurant menu, then confirm checkout again.');
           await sendCartView(from, session, 'Please review your cart after the saved menu prices are added.');
           return;
         }
@@ -1370,7 +1371,7 @@ app.post('/webhook', async (req, res) => {
             throw new Error('Paystack did not return temporary bank transfer details');
           }
           session.step = 'AWAITING_PAYMENT';
-          await sendText(from, `🧾 *QuickEats Order ${orderNumber}*\n\n${formatOrderBreakdown(session)}\n\n🏦 *Pay by bank transfer*\nBank: ${payment.bank.name}\nAccount name: ${payment.account_name || 'Paystack'}\nAccount number: ${payment.account_number}\n\n⏳ This account expires at ${new Date(payment.account_expires_at || expiresAt).toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}.\n\nTransfer the exact amount shown above. Your order will be confirmed automatically after Paystack verifies payment. Do not send a transfer receipt as proof, and never share your PIN or OTP.`);
+          await sendText(from, `🧾 *Zenzora Order ${orderNumber}*\n\n${formatOrderBreakdown(session)}\n\n🏦 *Pay by bank transfer*\nBank: ${payment.bank.name}\nAccount name: ${payment.account_name || 'Paystack'}\nAccount number: ${payment.account_number}\n\n⏳ This account expires at ${new Date(payment.account_expires_at || expiresAt).toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}.\n\nTransfer the exact amount shown above. Your order will be confirmed automatically after Paystack verifies payment. Do not send a transfer receipt as proof, and never share your PIN or OTP.`);
         } else {
           const payment = await paystackRequest('transaction/initialize', {
             email, amount: amountKobo, currency: 'NGN', reference,
