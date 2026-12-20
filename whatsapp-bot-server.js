@@ -55,6 +55,21 @@ function calculateDeliveryFee(distanceKm) {
 
 // ---------- SESSIONS ----------
 const sessions = {};
+// Serialize concurrent messages from the same WhatsApp number on this
+// single-instance Render service so one message cannot overwrite another's state.
+const sessionLocks = new Map();
+async function acquireSessionLock(phone) {
+  const previous = sessionLocks.get(phone) || Promise.resolve();
+  let unlock;
+  const current = new Promise(resolve => { unlock = resolve; });
+  const chain = previous.then(() => current);
+  sessionLocks.set(phone, chain);
+  await previous;
+  return () => {
+    unlock();
+    if (sessionLocks.get(phone) === chain) sessionLocks.delete(phone);
+  };
+}
 function isMenuItemAvailable(item) {
   return Boolean(item?.in_stock) &&
     (!item.stock_pause_until || new Date(item.stock_pause_until).getTime() <= Date.now());
@@ -1187,6 +1202,7 @@ app.post('/webhook', async (req, res) => {
   }
 
   let activeSessionPhone = null;
+  let releaseSessionLock = null;
   let messageId = null;
   let messageClaimed = false;
   let processingSucceeded = false;
@@ -1231,6 +1247,7 @@ app.post('/webhook', async (req, res) => {
 
     const from = message.from;
     activeSessionPhone = from;
+    releaseSessionLock = await acquireSessionLock(from);
     // Restore the customer's conversation after a free Render restart/sleep.
     const { data: savedSession, error: savedSessionError } = await supabase
       .from('whatsapp_sessions')
@@ -1767,6 +1784,11 @@ app.post('/webhook', async (req, res) => {
       } catch (sessionError) {
         console.error('WhatsApp session persistence failed:', sessionError.message);
       }
+    }
+
+    if (releaseSessionLock) {
+      releaseSessionLock();
+      releaseSessionLock = null;
     }
 
     if (messageClaimed && messageId) {
