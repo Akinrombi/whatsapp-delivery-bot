@@ -15,15 +15,14 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID || process.env.WHATSAPP_PHONE_ID || '';
 const WHATSAPP_GRAPH_API_VERSION = process.env.WHATSAPP_GRAPH_API_VERSION || 'v26.0';
 const META_APP_SECRET = process.env.META_APP_SECRET || '';
-const VERIFY_TOKEN = process.env.VERIFY_TOKEN || 'my_verify_token';
-let missingMetaSecretWarningShown = false;
+const VERIFY_TOKEN = process.env.VERIFY_TOKEN || '';
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '');
 
 // DELIVERY FEE CONSTANTS
 const BASE_FEE = 1000;
-const BASE_DISTANCE_KM = 3;
-const EXTRA_PER_KM = 300;
+const BASE_DISTANCE_KM = 1;
+const EXTRA_PER_KM = 200;
 
 const FLOW_ID = process.env.FLOW_ID || '';            
 const FLOW_MODE = process.env.FLOW_MODE || 'published'; 
@@ -48,13 +47,29 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 }
 
 function calculateDeliveryFee(distanceKm) {
-  if (distanceKm <= BASE_DISTANCE_KM) return BASE_FEE;
-  const extraKm = distanceKm - BASE_DISTANCE_KM;
-  return Math.round(BASE_FEE + (extraKm * EXTRA_PER_KM));
+  if (!Number.isFinite(Number(distanceKm)) || Number(distanceKm) < 0) {
+    throw new Error('A valid delivery distance is required');
+  }
+  return BASE_FEE + Math.max(0, Math.ceil(Number(distanceKm)) - BASE_DISTANCE_KM) * EXTRA_PER_KM;
 }
 
 // ---------- SESSIONS ----------
 const sessions = {};
+// Serialize concurrent messages from the same WhatsApp number on this
+// single-instance Render service so one message cannot overwrite another's state.
+const sessionLocks = new Map();
+async function acquireSessionLock(phone) {
+  const previous = sessionLocks.get(phone) || Promise.resolve();
+  let unlock;
+  const current = new Promise(resolve => { unlock = resolve; });
+  const chain = previous.then(() => current);
+  sessionLocks.set(phone, chain);
+  await previous;
+  return () => {
+    unlock();
+    if (sessionLocks.get(phone) === chain) sessionLocks.delete(phone);
+  };
+}
 function isMenuItemAvailable(item) {
   return Boolean(item?.in_stock) &&
     (!item.stock_pause_until || new Date(item.stock_pause_until).getTime() <= Date.now());
@@ -89,7 +104,7 @@ async function refreshCartPricesFromSavedMenu(session) {
   let changed = false;
   const missing = [];
   for (const cartItem of session.cart) {
-    const matched = findMatchingMenuItem(cartItem.name, menuItems || []);
+    const matched = (menuItems || []).find(item => String(item.id) === String(cartItem.id)) || findMatchingMenuItem(cartItem.name, menuItems || []);
     if (!matched || !Number.isFinite(Number(matched.price)) || Number(matched.price) <= 0) { missing.push(cartItem.name); continue; }
     if (String(cartItem.id) !== String(matched.id) || Number(cartItem.price) !== Number(matched.price) || cartItem.name !== matched.name || cartItem.custom) changed = true;
     cartItem.id = matched.id; cartItem.name = matched.name; cartItem.price = Number(matched.price); cartItem.custom = false;
@@ -228,8 +243,8 @@ app.post('/paystack/webhook', async (req, res) => {
         const customerPhone=normalizeWhatsAppPhone(order?.customer_phone);
         if (customerPhone) await sendText(customerPhone,
           providerStatus==='processed'
-            ? '✅ Your QuickEats refund for order '+(order?.order_number||'')+' has been processed by Paystack. Your bank may take additional time to reflect it.'
-            : '⚠️ Your QuickEats refund for order '+(order?.order_number||'')+' could not be completed by Paystack. QuickEats support will follow up.'
+            ? '✅ Your Zenzora refund for order '+(order?.order_number||'')+' has been processed by Paystack. Your bank may take additional time to reflect it.'
+            : '⚠️ Your Zenzora refund for order '+(order?.order_number||'')+' could not be completed by Paystack. Zenzora support will follow up.'
         );
       }
       return res.sendStatus(200);
@@ -254,10 +269,11 @@ app.post('/paystack/webhook', async (req, res) => {
 
 // ---------- WHATSAPP HELPERS ----------
 app.get('/webhook', (req, res) => {
+  if (!VERIFY_TOKEN) return res.sendStatus(503);
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  if (mode && token === VERIFY_TOKEN) res.status(200).send(challenge);
+  if (mode === 'subscribe' && token === VERIFY_TOKEN && challenge) res.status(200).send(challenge);
   else res.sendStatus(403);
 });
 
@@ -446,7 +462,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
         amount: Number(refund.amount_kobo),
         currency: 'NGN',
         customer_note: reason,
-        merchant_note: 'QuickEats partial item refund for order ' + (order.order_number || order.id)
+        merchant_note: 'Zenzora partial item refund for order ' + (order.order_number || order.id)
       }, {
         headers:{ Authorization:'Bearer '+PAYSTACK_SECRET_KEY, 'Content-Type':'application/json' },
         timeout:20000
@@ -475,7 +491,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
       }
 
       const notificationSent = await sendText(customerPhone,
-          '💸 QuickEats refund update for order ' + (order.order_number || '') +
+          '💸 Zenzora refund update for order ' + (order.order_number || '') +
           '\nItem: ' + refund.item_name + ' (' + refund.quantity + ')' +
           '\nAmount: ' + naira(refund.amount) +
           '\nStatus: ' + providerStatus +
@@ -501,7 +517,7 @@ app.post('/api/vendor/refund-item', async (req, res) => {
     }
   } catch (error) {
     console.error('Vendor refund endpoint failed:',error.message);
-    return res.status(500).json({success:false,message:'Refund could not be completed. Please contact QuickEats support.'});
+    return res.status(500).json({success:false,message:'Refund could not be completed. Please contact Zenzora support.'});
   }
 });
 
@@ -580,7 +596,7 @@ app.post('/api/vendor/suggest-replacement', async (req,res) => {
     }).select('id,token,expires_at').single();
     if(insertError||!adjustment)return res.status(500).json({success:false,message:'Could not create the customer approval request.'});
 
-    const message='🍽️ *QuickEats order update*\n\nOrder '+(order.order_number||'')+
+    const message='🍽️ *Zenzora order update*\n\nOrder '+(order.order_number||'')+
       '\nSorry, '+String(original.name||'your selected item')+' is unavailable. '+
       vendor.store_name+' suggests '+replacement.name+' instead.\n\nReplacement price: '+naira(replacement.price)+' each (same price as your original item).\nQuantity: '+quantity+
       '\n\nReply *APPROVE '+token+'* to accept, or *REJECT '+token+'* to decline. Nothing will change until you approve. This request expires in 30 minutes.';
@@ -609,7 +625,7 @@ async function handleCustomerReplacementReply(from,text) {
     return true;
   }
   if(!adjustment){
-    await sendText(from,'We could not find that QuickEats replacement code. Please check the code and try again.');
+    await sendText(from,'We could not find that Zenzora replacement code. Please check the code and try again.');
     return true;
   }
   const customerPhone=normalizeWhatsAppPhone(from);
@@ -743,7 +759,7 @@ app.post('/api/rider/resend-delivery-code', async (req, res) => {
       return res.status(409).json({ success: false, message: 'The customer phone number is not in a valid WhatsApp format. Update the customer number before resending.' });
     }
 
-    const message = `🔐 *QuickEats delivery verification code*\n\nYour code for order ${order.order_number} is: *${order.delivery_code}*\n\nPlease share this code only with your assigned QuickEats rider when your order arrives.`;
+    const message = `🔐 *Zenzora delivery verification code*\n\nYour code for order ${order.order_number} is: *${order.delivery_code}*\n\nPlease share this code only with your assigned Zenzora rider when your order arrives.`;
     const sent = await sendText(customerPhone, message);
     if (!sent) {
       await supabase.from('delivery_code_resend_logs').delete().eq('id', logRow.id);
@@ -760,7 +776,7 @@ app.post('/api/rider/resend-delivery-code', async (req, res) => {
 
 // ---------- BOT STEPS ----------
 async function sendMainMenu(to) {
-  await sendList(to, 'QuickEats 🍽️', 'Welcome! Ordering is easy. Tap Order Food to browse restaurants, or simply type what you want, for example: 2 jollof rice and 3 chicken. I will find restaurants and show you the prices before checkout.', 'Start Order', 'What would you like?', [
+  await sendList(to, 'Zenzora 🍽️', 'Welcome! Ordering is easy. Tap Order Food to browse restaurants, or simply type what you want, for example: 2 jollof rice and 3 chicken. I will find restaurants and show you the prices before checkout.', 'Start Order', 'What would you like?', [
     { id: 'service_food', title: '🍔 Order Food', description: 'Browse open restaurants and menus' },
     { id: 'service_search', title: '🔍 Find Food', description: 'Search for a dish or restaurant' },
     { id: 'service_ride', title: '🛺 Book a Ride', description: 'Coming soon' },
@@ -787,8 +803,8 @@ async function sendVendorList(to, page = 0, note = '') {
 }
 
 async function sendMenuList(to, vendorId, page = 0, note = '', category = null) {
-  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('accepting_orders').eq('id', vendorId).maybeSingle();
-  if (orderStatusError || !orderStatus || orderStatus.accepting_orders === false) {
+  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('is_open, accepting_orders').eq('id', vendorId).maybeSingle();
+  if (orderStatusError || !orderStatus || orderStatus.is_open !== true || orderStatus.accepting_orders === false) {
     await sendText(to, 'This restaurant has paused new orders. Please choose another restaurant or try again later.');
     return;
   }
@@ -837,8 +853,8 @@ async function sendMenuList(to, vendorId, page = 0, note = '', category = null) 
 }
 
 async function sendMenuFlow(to, vendorId, page = 0, note = '', category = null) {
-  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('accepting_orders').eq('id', vendorId).maybeSingle();
-  if (orderStatusError || !orderStatus || orderStatus.accepting_orders === false) {
+  const { data: orderStatus, error: orderStatusError } = await supabase.from('vendors').select('is_open, accepting_orders').eq('id', vendorId).maybeSingle();
+  if (orderStatusError || !orderStatus || orderStatus.is_open !== true || orderStatus.accepting_orders === false) {
     await sendText(to, 'This restaurant has paused new orders. Please choose another restaurant or try again later.');
     return;
   }
@@ -987,8 +1003,8 @@ async function searchRestaurantsForNaturalOrder(to, rawText, profileName, sessio
     return;
   }
   const { data: vendors, error: vendorError } = await supabase.from('vendors')
-    .select('id, store_name, address, phone, latitude, longitude')
-    .eq('is_open', true).order('store_name', { ascending: true }).limit(200);
+     .select('id, store_name, address, phone, latitude, longitude, accepting_orders')
+    .eq('is_open', true).eq('accepting_orders', true).order('store_name', { ascending: true }).limit(200);
   if (vendorError || !vendors?.length) {
     await sendText(to, 'Sorry, I could not find any open restaurants right now. Please try again shortly.');
     return;
@@ -1051,7 +1067,7 @@ async function searchRestaurantsForNaturalOrder(to, rawText, profileName, sessio
 }
 
 async function startVendorCustomQuote(to, profileName, session, candidate) {
-  // QuickEats accepts the order immediately and never contacts the restaurant for custom items.
+  // Zenzora accepts the order immediately and never contacts the restaurant for custom items.
   // Items missing from the saved menu are included at ₦0 until an admin adds a menu price.
   // This avoids inventing a price or charging the customer an amount they were not shown.
   session.vendorId = candidate.vendor.id;
@@ -1098,7 +1114,7 @@ async function handleVendorQuoteReply(from, text) {
   }
   if (quote.status !== 'pending' || new Date(quote.expires_at).getTime() < Date.now()) {
     if (quote.status === 'pending') await supabase.from('whatsapp_quote_requests').update({ status: 'expired', updated_at: new Date().toISOString() }).eq('id', quote.id);
-    await sendText(from, 'This QuickEats quote request has expired or has already been answered.');
+    await sendText(from, 'This Zenzora quote request has expired or has already been answered.');
     return true;
   }
   const customerPhone = quote.customer_phone;
@@ -1170,51 +1186,68 @@ function sendEditCartList(to, session) {
 
 // ---------- WEBHOOK ----------
 app.post('/webhook', async (req, res) => {
-  // Verify Meta's SHA-256 signature when the app secret is configured in Render.
-  if (META_APP_SECRET) {
-    const signature = String(req.headers['x-hub-signature-256'] || '');
-    const expected = 'sha256=' + crypto.createHmac('sha256', META_APP_SECRET)
-      .update(req.rawBody || Buffer.alloc(0)).digest('hex');
-    const receivedBuffer = Buffer.from(signature);
-    const expectedBuffer = Buffer.from(expected);
-    if (receivedBuffer.length !== expectedBuffer.length ||
-        !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)) {
-      return res.sendStatus(401);
-    }
-  } else if (!missingMetaSecretWarningShown) {
-    missingMetaSecretWarningShown = true;
-    console.warn('META_APP_SECRET is not configured; WhatsApp webhook signature validation is disabled.');
+  // Reject unsigned webhook traffic. Configure META_APP_SECRET in Render before deployment.
+  if (!META_APP_SECRET) {
+    console.error('META_APP_SECRET is missing; rejecting WhatsApp webhook requests.');
+    return res.sendStatus(503);
   }
-  res.sendStatus(200);
+  const signature = String(req.headers['x-hub-signature-256'] || '');
+  const expected = 'sha256=' + crypto.createHmac('sha256', META_APP_SECRET)
+    .update(req.rawBody || Buffer.alloc(0)).digest('hex');
+  const receivedBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
+  if (receivedBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)) {
+    return res.sendStatus(401);
+  }
+
   let activeSessionPhone = null;
+  let releaseSessionLock = null;
+  let messageId = null;
+  let messageClaimed = false;
+  let processingSucceeded = false;
+  let processingError = null;
   try {
     const value = req.body.entry?.[0]?.changes?.[0]?.value;
     const message = value?.messages?.[0];
-    if (!message?.id) return;
+    if (!message?.id) return res.sendStatus(200);
+    messageId = String(message.id);
 
-    // Durable deduplication works across Render instances and process restarts.
-    const { error: dedupeError } = await supabase
-      .from('whatsapp_processed_messages')
-      .insert({ message_id: message.id });
-    if (dedupeError) {
-      if (dedupeError.code === '23505') return; // Meta retried an already-processed message.
-      console.error('WhatsApp message deduplication failed:', dedupeError.message);
-      return; // Fail closed: never risk creating a duplicate order.
+    // Claim messages atomically. Completed messages are acknowledged; failed or
+    // expired processing attempts can be retried by Meta without duplicating work.
+    const { data: claimed, error: claimError } = await supabase.rpc('claim_whatsapp_message', {
+      p_message_id: messageId
+    });
+    if (claimError) {
+      console.error('WhatsApp message claim failed:', claimError.message);
+      return res.sendStatus(503);
     }
+    if (claimed !== true) {
+      const { data: prior, error: priorError } = await supabase
+        .from('whatsapp_processed_messages')
+        .select('status')
+        .eq('message_id', messageId)
+        .maybeSingle();
+      if (priorError) return res.sendStatus(503);
+      return res.sendStatus(prior?.status === 'processed' ? 200 : 503);
+    }
+    messageClaimed = true;
+    processingSucceeded = true;
 
-    // Global QuickEats shutdown: stop WhatsApp ordering while preserving payment callbacks for orders already created.
+    // Global Zenzora shutdown: stop WhatsApp ordering while preserving payment callbacks for orders already created.
     const { data: systemControl, error: systemControlError } = await supabase
       .from('quickeats_system_control')
       .select('enabled, shutdown_message')
       .eq('id', 'global')
       .maybeSingle();
     if (systemControlError || !systemControl || systemControl.enabled === false) {
-      await sendText(message.from, systemControl?.shutdown_message || 'QuickEats is temporarily unavailable. Please try again later.');
+      await sendText(message.from, systemControl?.shutdown_message || 'Zenzora is temporarily unavailable. Please try again later.');
       return;
     }
 
     const from = message.from;
     activeSessionPhone = from;
+    releaseSessionLock = await acquireSessionLock(from);
     // Restore the customer's conversation after a free Render restart/sleep.
     const { data: savedSession, error: savedSessionError } = await supabase
       .from('whatsapp_sessions')
@@ -1264,7 +1297,7 @@ app.post('/webhook', async (req, res) => {
       let answers = {}; try { answers = JSON.parse(message.interactive.nfm_reply.response_json || '{}'); } catch (e) {}
       if (!session.vendorId || !session.flowItems.length) { await sendText(from, 'Session expired. Send *menu*.'); return; }
       const ids = session.flowItems.map(i => i.id);
-      const { data: fresh } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').in('id', ids);
+      const { data: fresh } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').eq('vendor_id', session.vendorId).in('id', ids);
       const freshById = {}; (fresh || []).forEach(f => { freshById[f.id] = f; });
       const added = [], skipped = [];
       session.flowItems.forEach((it, idx) => {
@@ -1326,7 +1359,7 @@ app.post('/webhook', async (req, res) => {
         const pricing = await refreshCartPricesFromSavedMenu(session);
         if (pricing.missing.length) {
           session.step = 'AWAITING_CONFIRM';
-          await sendText(from, '⚠️ I cannot calculate a correct total yet because these items do not have a saved, available menu price: ' + pricing.missing.join(', ') + '. Your order has not been charged. Please ask the QuickEats admin to add the correct prices to this restaurant menu, then confirm checkout again.');
+          await sendText(from, '⚠️ I cannot calculate a correct total yet because these items do not have a saved, available menu price: ' + pricing.missing.join(', ') + '. Your order has not been charged. Please ask the Zenzora admin to add the correct prices to this restaurant menu, then confirm checkout again.');
           await sendCartView(from, session, 'Please review your cart after the saved menu prices are added.');
           return;
         }
@@ -1348,16 +1381,45 @@ app.post('/webhook', async (req, res) => {
         const amountKobo = Math.round(breakdown.total * 100);
         if (!Number.isSafeInteger(amountKobo) || amountKobo < 100) throw new Error('Invalid order amount');
         const pin = crypto.randomInt(1000, 10000).toString();
-        const orderNumber = '#' + Date.now().toString().slice(-6);
-        const reference = 'QE-' + crypto.randomUUID();
-        const { data: order, error: insertError } = await supabase.from('orders').insert({
-          order_number: orderNumber, vendor_id: session.vendorId, customer_name: profileName, customer_phone: from,
-          delivery_address: session.address, notes: session.note || null,
-          items: session.cart.map(i => { const qty = Number(i.qty) || 0; const unitPrice = Number(i.price) || 0; return { id: i.id, name: i.name, qty, quantity: qty, price: unitPrice, unit_price: unitPrice, line_total: Math.round(qty * unitPrice * 100) / 100, custom: !!i.custom, unit: i.unit || null }; }),
-          total: subtotal, delivery_fee: fee, status: 'awaiting_payment', delivery_code: pin, source: 'whatsapp',
-          payment_status: 'unpaid', payment_reference: reference, wa_pending: false
-        }).select('id').single();
-        if (insertError) throw insertError;
+        // A Meta retry carries the same message ID, so its reference and order
+        // number remain stable even if the webhook must retry.
+        const messageHash = crypto.createHash('sha256').update(messageId).digest('hex');
+        const reference = 'QE-WA-' + messageHash.slice(0, 32);
+        const { data: existingOrder, error: existingOrderError } = await supabase
+          .from('orders')
+          .select('id, order_number, status, payment_status')
+          .eq('payment_reference', reference)
+          .maybeSingle();
+        if (existingOrderError) throw existingOrderError;
+        if (existingOrder && (existingOrder.status === 'cancelled' || existingOrder.payment_status !== 'unpaid')) {
+          await sendText(from, 'This checkout message has already been processed. Please send *menu* to start a fresh order if you still need help.');
+          session.step = 'IDLE';
+          return;
+        }
+        const orderNumber = existingOrder?.order_number || ('#WA-' + messageHash.slice(0, 12).toUpperCase());
+        let order = existingOrder;
+        if (!order) {
+          const { data: createdOrder, error: createOrderError } = await supabase.rpc('create_whatsapp_order', {
+            p_vendor_id: session.vendorId,
+            p_items: session.cart.map(i => ({
+              id: i.id,
+              qty: Number(i.qty),
+              price: Number(i.price)
+            })),
+            p_delivery_address: session.address,
+            p_customer_name: profileName,
+            p_customer_phone: from,
+            p_notes: session.note || null,
+            p_delivery_distance_km: Number(session.distanceKm || 0),
+            p_payment_method: session.paymentMethod,
+            p_order_number: orderNumber,
+            p_payment_reference: reference,
+            p_delivery_code: pin
+          });
+          if (createOrderError) throw createOrderError;
+          if (!createdOrder?.id) throw new Error('The order service did not confirm the WhatsApp order.');
+          order = createdOrder;
+        }
         orderId = order.id;
         if (session.paymentMethod === 'bank_transfer') {
           const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
@@ -1370,7 +1432,7 @@ app.post('/webhook', async (req, res) => {
             throw new Error('Paystack did not return temporary bank transfer details');
           }
           session.step = 'AWAITING_PAYMENT';
-          await sendText(from, `🧾 *QuickEats Order ${orderNumber}*\n\n${formatOrderBreakdown(session)}\n\n🏦 *Pay by bank transfer*\nBank: ${payment.bank.name}\nAccount name: ${payment.account_name || 'Paystack'}\nAccount number: ${payment.account_number}\n\n⏳ This account expires at ${new Date(payment.account_expires_at || expiresAt).toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}.\n\nTransfer the exact amount shown above. Your order will be confirmed automatically after Paystack verifies payment. Do not send a transfer receipt as proof, and never share your PIN or OTP.`);
+          await sendText(from, `🧾 *Zenzora Order ${orderNumber}*\n\n${formatOrderBreakdown(session)}\n\n🏦 *Pay by bank transfer*\nBank: ${payment.bank.name}\nAccount name: ${payment.account_name || 'Paystack'}\nAccount number: ${payment.account_number}\n\n⏳ This account expires at ${new Date(payment.account_expires_at || expiresAt).toLocaleString('en-NG', { timeZone: 'Africa/Lagos' })}.\n\nTransfer the exact amount shown above. Your order will be confirmed automatically after Paystack verifies payment. Do not send a transfer receipt as proof, and never share your PIN or OTP.`);
         } else {
           const payment = await paystackRequest('transaction/initialize', {
             email, amount: amountKobo, currency: 'NGN', reference,
@@ -1407,12 +1469,12 @@ app.post('/webhook', async (req, res) => {
     if (btnId === 'btn_reorder') {
        const lastOrder = session.tempLastOrder;
        if (!lastOrder) { await sendMainMenu(from); return; }
-       const { data: v } = await supabase.from('vendors').select('id, store_name, is_open').eq('id', lastOrder.vendor_id).maybeSingle();
-       if (!v || !v.is_open) { await sendText(from, 'Restaurant closed. Send *menu*.'); return; }
+       const { data: v } = await supabase.from('vendors').select('id, store_name, is_open, accepting_orders').eq('id', lastOrder.vendor_id).maybeSingle();
+       if (!v || !v.is_open || v.accepting_orders === false) { await sendText(from, 'Restaurant closed or not accepting orders. Send *menu*.'); return; }
        session.vendorId = v.id; session.vendorName = v.store_name;
        const itemIds = lastOrder.items.map(i => i.id).filter(id => id);
        if (itemIds.length > 0) {
-          const { data: freshItems } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').in('id', itemIds);
+          const { data: freshItems } = await supabase.from('menu_items').select('id, name, price, in_stock, stock_pause_until').eq('vendor_id', v.id).in('id', itemIds);
           const freshMap = {}; (freshItems || []).forEach(f => { freshMap[f.id] = f; });
           session.cart = lastOrder.items.map(i => { const f = freshMap[i.id]; return isMenuItemAvailable(f) ? { id: f.id, name: f.name, price: Number(f.price), qty: i.qty } : null; }).filter(i => i !== null);
        } else { session.cart = []; }
@@ -1553,8 +1615,8 @@ app.post('/webhook', async (req, res) => {
         session.step = 'IDLE';
         return;
       }
-      const { data: vendor } = await supabase.from('vendors').select('id, store_name, phone, is_open').eq('id', vendorId).maybeSingle();
-      if (!vendor || !vendor.is_open) {
+      const { data: vendor } = await supabase.from('vendors').select('id, store_name, phone, is_open, accepting_orders').eq('id', vendorId).maybeSingle();
+      if (!vendor || !vendor.is_open || vendor.accepting_orders === false) {
         await sendText(from, 'That restaurant is no longer open. Please send your order again to search other restaurants.');
         session.step = 'IDLE';
         return;
@@ -1597,8 +1659,8 @@ app.post('/webhook', async (req, res) => {
     // SELECT VENDOR & CATEGORIES
     if (listId && listId.startsWith('vendor_')) {
       const vendorId = listId.replace('vendor_', '');
-      const { data: v } = await supabase.from('vendors').select('id, store_name, is_open').eq('id', vendorId).maybeSingle();
-      if (!v || !v.is_open) { await sendText(from, 'Restaurant closed.'); return; }
+      const { data: v } = await supabase.from('vendors').select('id, store_name, is_open, accepting_orders').eq('id', vendorId).maybeSingle();
+      if (!v || !v.is_open || v.accepting_orders === false) { await sendText(from, 'Restaurant closed or not accepting orders.'); return; }
       session.vendorId = v.id; session.vendorName = v.store_name; session.cart = []; session.menuPage = 0; session.lastCategory = null;
       const { data: cats } = await supabase.from('menu_items').select('category').eq('vendor_id', vendorId).eq('in_stock', true).or('stock_pause_until.is.null,stock_pause_until.lte.' + new Date().toISOString()).not('category', 'is', null);
       const uniqueCats = [...new Set((cats || []).map(c => c.category))].filter(c => c && c.trim() !== '');
@@ -1705,7 +1767,9 @@ app.post('/webhook', async (req, res) => {
     await sendText(from, 'Send *menu* to start an order.');
 
   } catch (err) {
-    console.error('❌ Webhook error:', err.message);
+    processingSucceeded = false;
+    processingError = err?.message || 'WhatsApp message processing failed';
+    console.error('❌ Webhook error:', processingError);
   } finally {
     // Persist only the conversation state, never credentials or payment secrets.
     if (activeSessionPhone && sessions[activeSessionPhone]) {
@@ -1721,6 +1785,30 @@ app.post('/webhook', async (req, res) => {
         console.error('WhatsApp session persistence failed:', sessionError.message);
       }
     }
+
+    if (releaseSessionLock) {
+      releaseSessionLock();
+      releaseSessionLock = null;
+    }
+
+    if (messageClaimed && messageId) {
+      const now = new Date().toISOString();
+      const { error: stateError } = await supabase
+        .from('whatsapp_processed_messages')
+        .update({
+          status: processingSucceeded ? 'processed' : 'failed',
+          processed_at: processingSucceeded ? now : null,
+          updated_at: now,
+          last_error: processingSucceeded ? null : String(processingError || 'Processing failed').slice(0, 1000)
+        })
+        .eq('message_id', messageId);
+      if (stateError) {
+        console.error('Could not update WhatsApp message processing state:', stateError.message);
+        processingSucceeded = false;
+      }
+    }
+
+    if (!res.headersSent) res.sendStatus(processingSucceeded ? 200 : 500);
   }
 });
 
