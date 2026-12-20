@@ -56,7 +56,8 @@ The bot uses the service-role-only RPCs created by these migrations. Do not depl
 - Verify that the WhatsApp number is a production business number and that the access token is a long-lived system-user token.
 - Use a live Paystack key only when the business is ready to accept real payments; keep test credentials for controlled testing.
 - Configure `META_APP_SECRET` and `VERIFY_TOKEN` in Render before deployment; the webhook fails closed until both are present.
-- Confirm that the Render service is on an always-on plan suitable for live order processing. The bot currently keeps conversational state in process memory, so restarts can interrupt unfinished conversations; durable session storage is still required before scaling to multiple instances.
+- Conversational state is restored from and persisted to `public.whatsapp_sessions`; requests for the same phone number are serialized within the current single Render instance. Do not scale this service to multiple instances until distributed session locking is added.
+- The connected Render service currently uses the Free plan. Free services can spin down while idle, so background polling/status notifications are not guaranteed to run continuously. Use an always-on worker or database-triggered notification delivery for production-grade background processing.
 - Test a complete WhatsApp order, Paystack verification, vendor acceptance, rider assignment, delivery PIN verification, and customer status notifications using controlled test accounts.
 
 ## Current implementation notes
