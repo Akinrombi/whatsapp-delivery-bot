@@ -1,10 +1,10 @@
-# QuickEats WhatsApp Ordering Bot
+# Zenzora WhatsApp Ordering Bot
 
 Customer ordering runs through WhatsApp. The bot connects to the shared Supabase project, matches requested foods against vendor menus, creates orders, starts Paystack checkout, verifies payment callbacks, and sends order-status updates to customers. Rider and Vendor operations are handled by their separate apps.
 
 ## Required Render environment variables
 
-- `SUPABASE_URL` — QuickEats Supabase project URL.
+- `SUPABASE_URL` — Zenzora Supabase project URL.
 - `SUPABASE_SERVICE_KEY` — Supabase service-role key. Keep this only in Render secrets; never put it in browser code or commit it.
 - `WHATSAPP_TOKEN` — WhatsApp Cloud API access token.
 - `OPENAI_API_KEY` — OpenAI API key used server-side to transcribe customer WhatsApp voice notes. Keep it only in Render secrets; API usage is billed separately from ChatGPT.
